@@ -1,0 +1,4 @@
+__pycache__/
+requests/*.json
+requests/*.resp
+.env
