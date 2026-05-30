@@ -1,3 +1,6 @@
 python-telegram-bot>=22.0
 pillow>=10.0
 pystray
+opencv-python>=4.0
+pyttsx3
+pycaw

@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python D:/claudecode/telegram-bot/approval_hook.py"
+            "command": "D:/tools/Python12/python.exe D:/claudecode/telegram-bot/approval_hook.py",
+            "timeout": 180000
           }
         ]
       },
@@ -15,7 +16,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python D:/claudecode/telegram-bot/approval_hook.py"
+            "command": "D:/tools/Python12/python.exe D:/claudecode/telegram-bot/approval_hook.py",
+            "timeout": 180000
           }
         ]
       },
@@ -24,7 +26,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python D:/claudecode/telegram-bot/approval_hook.py"
+            "command": "D:/tools/Python12/python.exe D:/claudecode/telegram-bot/approval_hook.py",
+            "timeout": 180000
           }
         ]
       }
