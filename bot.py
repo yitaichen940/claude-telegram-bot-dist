@@ -230,7 +230,8 @@ async def cmd_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         '/dir [path] -- list dir\n'
         '/sendfile <p> -- send file\n'
         '/type <t> -- paste to PC\n'
-        '/vol mute/up/down -- volume\n\n'
+        '/vol mute/up/down -- volume\n'
+        '/monitor -- toggle monitor\n\n'
         'Send photo/file -> saved to downloads/'
     )
 
@@ -374,6 +375,43 @@ async def cmd_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"  typed ({len(text)} chars)")
     except Exception as e:
         await update.message.reply_text(f"  type failed: {e}")
+
+
+_monitor_toggle = None  # 由 tray.py 注入
+
+
+async def cmd_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _monitor_toggle:
+        _monitor_toggle()
+        await update.message.reply_text("  monitor toggled")
+    else:
+        await update.message.reply_text("  monitor not available")
+
+
+def _play_audio(path):
+    """在线程中播放音频文件（支持 OGG/WAV/MP3）"""
+    import pygame.mixer
+    pygame.mixer.init()
+    sound = pygame.mixer.Sound(path)
+    sound.play()
+    # 等待播放完毕
+    dur = int(sound.get_length()) + 1
+    time.sleep(dur)
+    pygame.mixer.quit()
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """接收手机语音消息，在 PC 上实时播放"""
+    voice = update.message.voice
+    tg_file = await context.bot.get_file(voice.file_id)
+    tmp = os.path.join(tempfile.gettempdir(), f"voice_{voice.file_id}.ogg")
+    await tg_file.download_to_drive(tmp)
+    await asyncio.to_thread(_play_audio, tmp)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    await update.message.reply_text("  played")
 
 
 async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -613,6 +651,8 @@ def create_app(token):
     app.add_handler(CommandHandler("vol", cmd_vol))
     app.add_handler(CommandHandler("order", cmd_order))
     app.add_handler(CommandHandler("type", cmd_type))
+    app.add_handler(CommandHandler("monitor", cmd_monitor))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, handle_incoming_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
 

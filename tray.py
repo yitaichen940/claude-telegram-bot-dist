@@ -196,9 +196,17 @@ class MotionDetector:
         # 1. 文字告警
         send_telegram(chat_id, text="[ALERT] 有人出现！")
 
-        # 2. 连拍 5 张
+        # 清理上次遗留的旧照片
+        import glob
+        for old in glob.glob(os.path.join(tempfile.gettempdir(), "motion_*.jpg")):
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
+
+        # 2. 连拍 7 张
         photos = []
-        for i in range(5):
+        for i in range(7):
             ret, frame = cap.read()
             if ret:
                 _, buf = cv2.imencode(".jpg", frame)
@@ -206,13 +214,13 @@ class MotionDetector:
                 with open(tmp, "wb") as f:
                     f.write(buf.tobytes())
                 photos.append(tmp)
-            if i < 4:
+            if i < 6:
                 time.sleep(0.5)
 
         for p in photos:
             send_telegram(chat_id, photo_path=p)
 
-        # 3. TTS 喊话
+        # 3. TTS 喊话（立刻执行，不等队列）
         try:
             import pyttsx3
             engine = pyttsx3.init()
@@ -226,10 +234,18 @@ class MotionDetector:
             time.sleep(0.5)
             _set_mute(True)
 
+        # 5. 等队列消费完再清理照片
+        time.sleep(15)
+        for p in photos:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
 
 # ── 托盘菜单 ────────────────────────────────────────────
 
-def _toggle_monitor(icon):
+def _toggle_monitor(icon=None):
     global monitoring, detector
     monitoring = not monitoring
     if monitoring:
@@ -239,7 +255,12 @@ def _toggle_monitor(icon):
     else:
         if detector:
             detector.stop()
-    icon.update_menu()
+    if icon:
+        icon.update_menu()
+
+
+# 注入到 bot 模块，实现 /monitor 命令远程控制
+bot._monitor_toggle = lambda: _toggle_monitor()
 
 
 def _build_menu():
