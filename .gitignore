@@ -1,8 +1,10 @@
 __pycache__/
-requests/*
-downloads/
-bot.log
+*.pyc
+.env
 .last_chat
 .restart
-.env
+bot.log
+downloads/
 images/
+requests/
+.claude/

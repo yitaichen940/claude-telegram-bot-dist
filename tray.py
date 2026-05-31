@@ -164,10 +164,13 @@ class MotionDetector:
 
             motion_pct = (fgmask > 0).sum() / fgmask.size * 100
 
+            if int(time.time()) % 30 == 0:
+                _log(f"Monitor alive: motion={motion_pct:.1f}%")
+
             if 3 < motion_pct < 80 and time.time() > self.cooldown_until:
                 _log(f"Motion detected: {motion_pct:.1f}%")
                 self._alert(cap)
-                self.cooldown_until = time.time() + 30
+                self.cooldown_until = time.time() + 6
 
             time.sleep(1)
 
@@ -194,7 +197,9 @@ class MotionDetector:
             time.sleep(0.3)
 
         # 1. 文字告警
+        _log("Alert: sending text...")
         send_telegram(chat_id, text="[ALERT] 有人出现！")
+        _log("Alert: text sent")
 
         # 清理上次遗留的旧照片
         import glob
@@ -205,6 +210,7 @@ class MotionDetector:
                 pass
 
         # 2. 连拍 7 张
+        _log("Alert: capturing photos...")
         photos = []
         for i in range(7):
             ret, frame = cap.read()
@@ -216,31 +222,38 @@ class MotionDetector:
                 photos.append(tmp)
             if i < 6:
                 time.sleep(0.5)
+        _log(f"Alert: {len(photos)} photos captured")
 
         for p in photos:
             send_telegram(chat_id, photo_path=p)
+        _log("Alert: photos queued")
 
-        # 3. TTS 喊话（立刻执行，不等队列）
+        # 3. TTS 喊话
+        _log("Alert: TTS starting...")
         try:
             import pyttsx3
             engine = pyttsx3.init()
             engine.say("识别到有人进入，已开启录像并发送移动端")
             engine.runAndWait()
+            _log("Alert: TTS done")
         except Exception as e:
             _log(f"TTS failed: {e}")
 
         # 4. 恢复静音状态
         if was_muted:
+            _log("Alert: restoring mute")
             time.sleep(0.5)
             _set_mute(True)
 
         # 5. 等队列消费完再清理照片
+        _log("Alert: waiting for queue drain...")
         time.sleep(15)
         for p in photos:
             try:
                 os.unlink(p)
             except OSError:
                 pass
+        _log("Alert: complete")
 
 
 # ── 托盘菜单 ────────────────────────────────────────────
