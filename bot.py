@@ -12,6 +12,7 @@ Telegram Bot -- 手机远程操控 Claude Code (v3)
 import asyncio
 import json
 import os
+import re
 import sys
 import uuid
 import hashlib
@@ -28,13 +29,59 @@ from telegram.ext import (
 )
 
 # -- 配置 --
+BOT_DIR = os.path.dirname(__file__)
+ENV_FILE = os.path.join(BOT_DIR, ".env")
+DATA_DIR = os.path.join(BOT_DIR, "data")
+DOWNLOADS_DIR = os.path.join(DATA_DIR, "downloads")
 DEFAULT_CWD = r"D:\claudecode\pptmake"
 CLAUDE_TIMEOUT = 300
 CLAUDE_BIN = r"C:\Users\fyh\AppData\Roaming\npm\claude.cmd"
-HOOK_SETTINGS = r"D:\claudecode\telegram-bot\hook_settings.json"
-REQUESTS_DIR = r"D:\claudecode\telegram-bot\requests"
+HOOK_SETTINGS = os.path.join(DATA_DIR, "hook_settings.json")
+REQUESTS_DIR = os.path.join(DATA_DIR, "requests")
 HEARTBEAT_FILE = os.path.join(REQUESTS_DIR, ".heartbeat")
+LAST_CHAT_FILE = os.path.join(DATA_DIR, "last_chat.txt")
 TG_MAX_LENGTH = 4000
+
+
+def _load_dotenv():
+    try:
+        with open(ENV_FILE, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+def _split_config(value: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[;,]", value or "") if part.strip()]
+
+
+def _parse_chat_ids(value: str) -> set[int]:
+    ids = set()
+    for part in _split_config(value):
+        try:
+            ids.add(int(part))
+        except ValueError:
+            pass
+    return ids
+
+
+_load_dotenv()
+ALLOWED_CHAT_IDS = _parse_chat_ids(os.environ.get("ALLOWED_CHAT_IDS", ""))
+ALLOWED_ROOTS = [
+    os.path.realpath(os.path.abspath(path))
+    for path in _split_config(os.environ.get("ALLOWED_ROOTS", r"D:\claudecode"))
+]
+MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_MB", "50")) * 1024 * 1024
+DOWNLOAD_RETENTION_DAYS = int(os.environ.get("DOWNLOAD_RETENTION_DAYS", "30"))
+DATA_MAX_BYTES = int(os.environ.get("DATA_MAX_MB", "500")) * 1024 * 1024
 
 chat_cwd: dict[int, str] = {}
 chat_session: dict[int, str] = {}
@@ -66,6 +113,101 @@ def split_message(text: str, limit: int = TG_MAX_LENGTH) -> list[str]:
     if text:
         chunks.append(text)
     return chunks
+
+
+def _chat_id(update: Update) -> int | None:
+    return update.effective_chat.id if update.effective_chat else None
+
+
+def is_authorized(update: Update) -> bool:
+    chat_id = _chat_id(update)
+    return is_allowed_chat_id(chat_id)
+
+
+def is_allowed_chat_id(chat_id: int | None) -> bool:
+    return chat_id is not None and chat_id in ALLOWED_CHAT_IDS
+
+
+async def require_auth(update: Update) -> bool:
+    if is_authorized(update):
+        return True
+    chat_id = _chat_id(update)
+    await update.message.reply_text(
+        f"unauthorized chat_id: {chat_id}\n"
+        "Add it to ALLOWED_CHAT_IDS in .env, then restart the bot."
+    )
+    return False
+
+
+def _is_under_root(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _safe_path(path: str) -> str | None:
+    candidate = os.path.realpath(os.path.abspath(path))
+    for root in ALLOWED_ROOTS:
+        if _is_under_root(candidate, root):
+            return candidate
+    return None
+
+
+def _safe_download_name(name: str) -> str:
+    name = os.path.basename(name or "file.bin")
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip(" .")
+    return name or "file.bin"
+
+
+def _downloads_dir() -> str:
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    return DOWNLOADS_DIR
+
+
+def _unique_download_path(name: str) -> str:
+    save_dir = _downloads_dir()
+    base, ext = os.path.splitext(name)
+    path = os.path.join(save_dir, name)
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(save_dir, f"{base}_{n}{ext}")
+        n += 1
+    return path
+
+
+def _cleanup_downloads():
+    if not os.path.isdir(DOWNLOADS_DIR):
+        return
+
+    now = time.time()
+    max_age = DOWNLOAD_RETENTION_DAYS * 86400
+    files = []
+    for name in os.listdir(DOWNLOADS_DIR):
+        path = os.path.join(DOWNLOADS_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        if max_age > 0 and now - stat.st_mtime > max_age:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        files.append((stat.st_mtime, stat.st_size, path))
+
+    total = sum(size for _, size, _ in files)
+    for _, size, path in sorted(files):
+        if total <= DATA_MAX_BYTES:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
 
 
 # -- 同步 Claude 调用（线程中运行）--
@@ -167,10 +309,17 @@ def _get_clipboard() -> str:
 
 def _set_clipboard(text: str) -> bool:
     try:
-        escaped = text.replace("'", "''")
         subprocess.run(
-            ["powershell", "-NoProfile", "-c", f"Set-Clipboard -Value '{escaped}'"],
-            capture_output=True, timeout=5,
+            [
+                "powershell",
+                "-NoProfile",
+                "-c",
+                "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ],
+            input=text,
+            text=True,
+            capture_output=True,
+            timeout=5,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         return True
@@ -181,29 +330,37 @@ def _set_clipboard(text: str) -> bool:
 # -- 命令 --
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     await update.message.reply_text(
-        "Claude Code Bot v3\n\n"
-        "Write/Edit/Bash 推送到手机审批。\n"
-        "回复 y 同意 / n 拒绝\n\n"
-        "/new -- 新会话\n/join <id> -- 接入会话\n"
-        "/status -- 状态\n/screenshot -- 截屏\n"
-        "/clipboard [text] -- 读取/写入剪贴板\n"
-        "/dir [路径] -- 列出目录\n"
-        "/sendfile <路径> -- 回传文件\n"
+        "Claude Code Bot v4\n\n"
+        "安全模式：仅 ALLOWED_CHAT_IDS 白名单可用。\n"
+        "/whoami -- 查看当前 chat_id\n"
+        "/status -- 查看 cwd、session、monitor 状态\n"
+        "/order -- 查看完整指令\n\n"
+        "常用：\n"
+        "/monitor on|off|status -- 开关/查询监控\n"
         "/camera -- 拍一张照片\n"
-        "/vol <mute/unmute/up/down/0-100> -- 调音量\n"
-        "/type <文字> -- 输入到PC\n"
-        "发文件/图片 -- 保存到PC"
+        "/screenshot -- 截屏\n"
+        "/dir [路径] -- 列目录（限制在 ALLOWED_ROOTS）\n"
+        "/sendfile <路径> -- 回传文件（限制在 ALLOWED_ROOTS）"
     )
+
+async def cmd_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"chat_id: {_chat_id(update)}")
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     chat_id = update.effective_chat.id
     chat_session[chat_id] = str(uuid.uuid4())
     await update.message.reply_text("new session")
 
 
 async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     chat_id = update.effective_chat.id
     args = context.args
     if not args:
@@ -214,35 +371,46 @@ async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     await update.message.reply_text(
-        '  Commands\n\n'
-        'Chat: direct message\n'
-        '/start -- welcome\n'
-        '/new -- new session\n'
-        '/join <id> -- join session\n'
-        '/status -- status\n'
-        '/order -- this list\n'
-        'Tool:\n'
-        '/screenshot -- screenshot\n'
-        '/camera -- camera photo\n'
-        '/clipboard -- read clipboard\n'
-        '/clipboard <t> -- write clipboard\n'
-        '/dir [path] -- list dir\n'
-        '/sendfile <p> -- send file\n'
-        '/type <t> -- paste to PC\n'
-        '/vol mute/up/down -- volume\n'
-        '/monitor -- toggle monitor\n\n'
-        'Send photo/file -> saved to downloads/'
+        "Commands\n\n"
+        "/whoami -- 查看 chat_id\n"
+        "/start -- 简要说明\n"
+        "/status -- 状态\n"
+        "/order -- 指令列表\n"
+        "/new -- 新 Claude 会话\n"
+        "/join <id> -- 加入 Claude 会话\n\n"
+        "Remote tools\n"
+        "/monitor on|off|status -- 监控开关/查询\n"
+        "/screenshot -- 截屏\n"
+        "/camera -- 拍照\n"
+        "/clipboard -- 读取剪贴板\n"
+        "/clipboard <文本> -- 写入剪贴板\n"
+        "/dir [路径] -- 列目录（限 ALLOWED_ROOTS）\n"
+        "/sendfile <路径> -- 回传文件（限 ALLOWED_ROOTS）\n"
+        "/type <文本> -- 粘贴到 PC\n"
+        "/vol mute|up|down -- 音量控制\n\n"
+        "直接发送文字会转给 Claude。发送文件/图片会保存到 downloads。"
     )
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     chat_id = update.effective_chat.id
     cwd = chat_cwd.get(chat_id, DEFAULT_CWD)
     sid = get_session_id(chat_id)
-    await update.message.reply_text(f"cwd: {cwd}\nsession: {sid[:8]}...")
+    monitor = "unknown"
+    if _monitor_status:
+        monitor = "ON" if _monitor_status() else "OFF"
+    await update.message.reply_text(
+        f"cwd: {cwd}\nsession: {sid[:8]}...\nmonitor: {monitor}"
+    )
 
 
 async def cmd_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     await update.message.chat.send_action("upload_photo")
     try:
         img = await asyncio.to_thread(ImageGrab.grab, all_screens=True)
@@ -256,6 +424,8 @@ async def cmd_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_clipboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     args = context.args
     if not args:
         content = await asyncio.to_thread(_get_clipboard)
@@ -268,27 +438,44 @@ async def cmd_clipboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_sendfile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     args = context.args
     if not args:
         await update.message.reply_text("usage: /sendfile <path>")
         return
 
-    path = " ".join(args)
+    path = _safe_path(" ".join(args))
+    if not path:
+        await update.message.reply_text("  path is outside ALLOWED_ROOTS")
+        return
     if not os.path.exists(path):
         await update.message.reply_text(f"  file not found: {path}")
+        return
+    if not os.path.isfile(path):
+        await update.message.reply_text(f"  not a file: {path}")
+        return
+    if os.path.getsize(path) > MAX_FILE_BYTES:
+        await update.message.reply_text("  file too large")
         return
 
     try:
         await update.message.chat.send_action("upload_document")
-        await update.message.reply_document(document=open(path, "rb"))
+        with open(path, "rb") as f:
+            await update.message.reply_document(document=f)
     except Exception as e:
         await update.message.reply_text(f"  send failed: {e}")
 
 
 async def cmd_dir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     args = context.args
     path = " ".join(args) if args else DEFAULT_CWD
-    path = os.path.abspath(path)
+    path = _safe_path(path)
+    if not path:
+        await update.message.reply_text("  path is outside ALLOWED_ROOTS")
+        return
     if not os.path.isdir(path):
         await update.message.reply_text(f"  not a directory: {path}")
         return
@@ -311,6 +498,8 @@ async def cmd_dir(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_camera(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     await update.message.chat.send_action("upload_photo")
     try:
         import cv2
@@ -343,6 +532,8 @@ def _vol_key(key):
 
 
 async def cmd_vol(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     args = context.args
     if not args:
         await update.message.reply_text("usage: /vol <mute|up|down>")
@@ -360,6 +551,8 @@ async def cmd_vol(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     args = context.args
     if not args:
         await update.message.reply_text("usage: /type <text to paste>")
@@ -377,15 +570,38 @@ async def cmd_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"  type failed: {e}")
 
 
-_monitor_toggle = None  # 由 tray.py 注入
+_monitor_toggle = None  # injected by tray.py
+_monitor_status = None
+_monitor_set = None
 
 
 async def cmd_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if _monitor_toggle:
-        _monitor_toggle()
-        await update.message.reply_text("  monitor toggled")
-    else:
+    if not await require_auth(update):
+        return
+
+    def fmt(state):
+        return "监控：开启" if state else "监控：关闭"
+
+    if not _monitor_toggle:
         await update.message.reply_text("  monitor not available")
+        return
+
+    arg = context.args[0].lower() if context.args else ""
+    if arg in ("status", "state", "s"):
+        if _monitor_status:
+            await update.message.reply_text(fmt(_monitor_status()))
+        else:
+            await update.message.reply_text("  monitor status not available")
+        return
+
+    if arg in ("on", "start", "enable"):
+        state = _monitor_set(True) if _monitor_set else _monitor_toggle()
+    elif arg in ("off", "stop", "disable"):
+        state = _monitor_set(False) if _monitor_set else _monitor_toggle()
+    else:
+        state = _monitor_toggle()
+
+    await update.message.reply_text(fmt(bool(state)))
 
 
 def _play_audio(path):
@@ -401,11 +617,20 @@ def _play_audio(path):
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     """接收手机语音消息，在 PC 上实时播放"""
     voice = update.message.voice
+    if voice.file_size and voice.file_size > MAX_FILE_BYTES:
+        await update.message.reply_text("  file too large")
+        return
     tg_file = await context.bot.get_file(voice.file_id)
     tmp = os.path.join(tempfile.gettempdir(), f"voice_{voice.file_id}.ogg")
     await tg_file.download_to_drive(tmp)
+    if os.path.getsize(tmp) > MAX_FILE_BYTES:
+        os.unlink(tmp)
+        await update.message.reply_text("  file too large")
+        return
     await asyncio.to_thread(_play_audio, tmp)
     try:
         os.unlink(tmp)
@@ -415,30 +640,44 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
     """接收手机发来的文件/图片，保存到 PC"""
-    save_dir = os.path.join(os.path.dirname(REQUESTS_DIR), "downloads")
-    os.makedirs(save_dir, exist_ok=True)
 
     if update.message.document:
         f = update.message.document
-        name = f.file_name or f"{f.file_id}.bin"
+        if f.file_size and f.file_size > MAX_FILE_BYTES:
+            await update.message.reply_text("  file too large")
+            return
+        name = _safe_download_name(f.file_name or f"{f.file_id}.bin")
         tg_file = await context.bot.get_file(f.file_id)
-        path = os.path.join(save_dir, name)
+        path = _unique_download_path(name)
         await tg_file.download_to_drive(path)
-        await update.message.reply_text(f"  saved: downloads/{name}")
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            os.unlink(path)
+            await update.message.reply_text("  file too large")
+            return
+        await update.message.reply_text(f"  saved: downloads/{os.path.basename(path)}")
     elif update.message.photo:
         photo = update.message.photo[-1]
         tg_file = await context.bot.get_file(photo.file_id)
         name = f"photo_{photo.file_id[-8:]}.jpg"
-        path = os.path.join(save_dir, name)
+        path = _unique_download_path(name)
         await tg_file.download_to_drive(path)
-        await update.message.reply_text(f"  saved: downloads/{name}")
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            os.unlink(path)
+            await update.message.reply_text("  file too large")
+            return
+        await update.message.reply_text(f"  saved: downloads/{os.path.basename(path)}")
 
 
 # -- 消息处理 --
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global _last_active_chat, _last_req_id
+    if not await require_auth(update):
+        return
+
     chat_id = update.effective_chat.id
     text = update.message.text.strip().lower()
 
@@ -457,8 +696,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 普通消息 → 转发给 Claude
     _last_active_chat = chat_id
     try:
-        cf = os.path.join(os.path.dirname(__file__), '.last_chat')
-        with open(cf, 'w') as f:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(LAST_CHAT_FILE, 'w') as f:
             f.write(str(chat_id))
     except OSError:
         pass
@@ -563,7 +802,7 @@ async def _watch(app):
                     continue
 
                 chat_id = _last_active_chat
-                if chat_id is None:
+                if not is_allowed_chat_id(chat_id):
                     with open(resp_file, "w") as f:
                         f.write("denied")
                     continue
@@ -584,6 +823,7 @@ async def _watch(app):
             # 每 5 分钟清理超过 10 分钟的旧文件
             now = time.time()
             if now - last_cleanup > 300:
+                _cleanup_downloads()
                 for fname in os.listdir(REQUESTS_DIR):
                     if fname == ".heartbeat":
                         continue
@@ -610,8 +850,15 @@ _msg_lock = __import__('threading').Lock()
 
 def send_telegram(chat_id, text=None, photo_path=None):
     """线程安全：写入队列，由 bot 事件循环消费"""
+    if not is_allowed_chat_id(chat_id):
+        return
     with _msg_lock:
-        _pending_messages.append((chat_id, text, photo_path))
+        _pending_messages.append((chat_id, text, photo_path, 0))
+
+
+def pending_message_count() -> int:
+    with _msg_lock:
+        return len(_pending_messages)
 
 
 async def _drain_messages():
@@ -622,15 +869,26 @@ async def _drain_messages():
             if _pending_messages:
                 batch = _pending_messages[:]
                 _pending_messages.clear()
-        for chat_id, text, photo_path in batch:
+        for item in batch:
+            if len(item) == 3:
+                chat_id, text, photo_path = item
+                attempts = 0
+            else:
+                chat_id, text, photo_path, attempts = item
             try:
                 if photo_path:
-                    await _app.bot.send_photo(chat_id, open(photo_path, "rb"))
+                    with open(photo_path, "rb") as f:
+                        await _app.bot.send_photo(chat_id, f)
+                    await asyncio.sleep(0.3)
                 if text:
                     await _app.bot.send_message(chat_id, text)
+                    await asyncio.sleep(0.1)
             except Exception as e:
-                pass
-        await __import__('asyncio').sleep(1)
+                print(f"[telegram-send] failed: {e}")
+                if attempts < 3:
+                    with _msg_lock:
+                        _pending_messages.append((chat_id, text, photo_path, attempts + 1))
+        await asyncio.sleep(1)
 
 
 # -- 入口 --
@@ -640,6 +898,7 @@ def create_app(token):
     app = Application.builder().token(token).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler("status", cmd_status))

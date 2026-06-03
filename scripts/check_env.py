@@ -1,13 +1,6 @@
-"""
-Environment Check — 检测运行环境
-=================================
-检查 Python版本、pip包、摄像头、Claude CLI、磁盘空间。
-"""
-
 import os
-import sys
 import shutil
-import subprocess
+import sys
 
 
 def check_python():
@@ -19,8 +12,8 @@ def check_python():
 
 def check_disk():
     try:
-        d = os.path.dirname(os.path.abspath(__file__))
-        drive = os.path.splitdrive(d)[0] or "C:"
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        drive = os.path.splitdrive(root)[0] or "C:"
         usage = shutil.disk_usage(drive)
         gb = usage.free / (1024 ** 3)
         ok = gb > 2
@@ -28,22 +21,19 @@ def check_disk():
         return ok
     except Exception:
         print("  Disk .................. check failed")
-        return True  # don't block
+        return True
 
 
 def check_camera():
     try:
         import cv2
         cap = cv2.VideoCapture(0)
-        if cap.isOpened():
-            cap.release()
-            print("  Camera ............... detected")
-            return True
+        ok = cap.isOpened()
         cap.release()
-        print("  Camera ............... not found (monitor disabled)")
-        return True  # not required
+        print("  Camera ............... detected" if ok else "  Camera ............... not found")
+        return True
     except ImportError:
-        print("  Camera ............... opencv not installed")
+        print("  Camera ............... opencv-python not installed")
         return True
     except Exception:
         print("  Camera ............... check failed")
@@ -51,84 +41,79 @@ def check_camera():
 
 
 def check_claude():
-    paths = [
+    candidates = [
         os.path.expandvars(r"%APPDATA%\npm\claude.cmd"),
         os.path.expandvars(r"%APPDATA%\npm\claude"),
         shutil.which("claude"),
         shutil.which("claude.cmd"),
     ]
-    for p in paths:
-        if p and os.path.exists(p):
-            print(f"  Claude CLI ........... found: {p}")
+    for path in candidates:
+        if path and os.path.exists(path):
+            print(f"  Claude CLI ........... found: {path}")
             return True
-    print("  Claude CLI ........... NOT FOUND (install: npm i -g @anthropic-ai/claude-code)")
+    print("  Claude CLI ........... not found")
     return False
 
 
 def check_packages():
     required = {
-        "python-telegram-bot": ("python-telegram-bot", "~5MB"),
-        "PIL": ("pillow", "~5MB"),
-        "pystray": ("pystray", "~50KB"),
+        "telegram": "python-telegram-bot",
+        "PIL": "pillow",
+        "pystray": "pystray",
     }
     optional = {
-        "pygame": ("pygame", "~15MB (voice intercom)"),
-        "cv2": ("opencv-python", "~50MB (motion monitor)"),
-        "pycaw": ("pycaw", "~1MB (volume control)"),
-        "pyttsx3": ("pyttsx3", "~200KB (TTS warnings)"),
+        "cv2": "opencv-python",
+        "pycaw": "pycaw",
+        "pyttsx3": "pyttsx3",
+        "pygame": "pygame",
     }
 
-    missing_req = []
-    missing_opt = []
-
+    missing_required = []
     print("\nRequired packages:")
-    for mod, (pkg, size) in required.items():
+    for module, package in required.items():
         try:
-            __import__(mod)
-            print(f"  {pkg:25s} OK ({size})")
+            __import__(module)
+            print(f"  {package:25s} OK")
         except ImportError:
-            print(f"  {pkg:25s} MISSING — {size}")
-            missing_req.append(pkg)
+            print(f"  {package:25s} MISSING")
+            missing_required.append(package)
 
+    missing_optional = []
     print("\nOptional packages:")
-    for mod, (pkg, size) in optional.items():
+    for module, package in optional.items():
         try:
-            __import__(mod)
-            print(f"  {pkg:25s} OK ({size})")
+            __import__(module)
+            print(f"  {package:25s} OK")
         except ImportError:
-            print(f"  {pkg:25s} MISSING — {size}")
-            missing_opt.append(pkg)
+            print(f"  {package:25s} MISSING")
+            missing_optional.append(package)
 
-    if missing_req:
-        print(f"\nMissing required: {len(missing_req)} package(s)")
-        print(f"Install: pip install {' '.join(missing_req)}")
-    if missing_opt:
-        print(f"\nMissing optional: {len(missing_opt)} package(s)")
-        print(f"Install: pip install {' '.join(missing_opt)}")
-
-    return len(missing_req) == 0
+    if missing_required:
+        print(f"\nInstall required packages: pip install {' '.join(missing_required)}")
+    if missing_optional:
+        print(f"Install optional packages: pip install {' '.join(missing_optional)}")
+    return not missing_required
 
 
 def main():
     print("=" * 50)
-    print("  Claude Telegram Bot — Environment Check")
+    print("  Claude Telegram Bot - Environment Check")
     print("=" * 50)
     print()
 
-    all_ok = True
-    all_ok &= check_python()
+    all_ok = check_python()
     all_ok &= check_disk()
     check_camera()
     all_ok &= check_claude()
-    pkgs_ok = check_packages()
+    packages_ok = check_packages()
 
     print()
-    if all_ok and pkgs_ok:
-        print("All checks passed! Run scripts/start.bat to launch.")
+    if all_ok and packages_ok:
+        print("All checks passed. Run start.bat to launch.")
     elif not all_ok:
-        print("Fix the FAIL items above before running.")
+        print("Fix the failed items above before running.")
     else:
-        print("Install missing packages, then run scripts/start.bat.")
+        print("Install missing packages, then run start.bat.")
 
 
 if __name__ == "__main__":

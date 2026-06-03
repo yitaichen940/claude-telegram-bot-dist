@@ -1,9 +1,13 @@
 __pycache__/
 *.pyc
 .env
+data/
 .last_chat
 .restart
+.stop_supervisor
+state.json
 bot.log
+supervisor.log
 downloads/
 images/
 requests/
